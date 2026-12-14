@@ -62,7 +62,17 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Descargar PVPC (ESIOS indicador 1001)
+      # El push forzado a gh-pages sustituye la rama entera: se recupera antes el
+      # histórico publicado para ampliarlo (la primera vez la rama aún no existe).
+      - name: Recuperar histórico previo (rama gh-pages)
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: gh-pages
+          path: site
+
+      - name: Descargar PVPC (ESIOS indicador 1001) y actualizar histórico
         if: steps.gate.outputs.run == 'true'
         env:
           ESIOS_TOKEN: ${{ secrets.ESIOS_TOKEN }}
@@ -70,8 +80,10 @@ jobs:
         run: |
           args="--output site/pvpc.json"
           if [ "$REQUIRE_TOMORROW" = "true" ]; then args="$args --require-tomorrow"; fi
+          mkdir -p site
           python scripts/fetch_pvpc.py $args
-          cat site/pvpc.json | head -c 400; echo
+          head -c 300 site/pvpc.json; echo
+          ls -la site
 
       - name: Publicar en GitHub Pages (rama gh-pages)
         if: steps.gate.outputs.run == 'true'
@@ -79,6 +91,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd site
+          rm -rf .git
           touch .nojekyll
           git init -q -b gh-pages
           git config user.name "github-actions[bot]"

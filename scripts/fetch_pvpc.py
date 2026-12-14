@@ -15,6 +15,9 @@ Variables de entorno:
     ESIOS_BASE_URL   (opcional) por defecto https://api.esios.ree.es
     PVPC_NOW         (opcional, tests) instante "actual" ISO-8601 con offset.
 
+Además actualiza el histórico (history_daily.json / history_12m.json, ver history.py)
+sin que un fallo ahí impida publicar los precios.
+
 Códigos de salida: 0 OK · 1 datos no disponibles tras los reintentos · 2 error fatal.
 """
 from __future__ import annotations
@@ -30,6 +33,8 @@ import urllib.request
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+
+import history  # noqa: E402  (mismo directorio: scripts/)
 
 MADRID = ZoneInfo("Europe/Madrid")
 INDICATOR_ID = 1001
@@ -66,12 +71,7 @@ def day_start(day: date) -> datetime:
     return datetime(day.year, day.month, day.day, tzinfo=MADRID)
 
 
-def expected_hours(day: date) -> int:
-    """23, 24 o 25. La resta se hace en UTC: entre datetimes con la misma zona,
-    Python restaría la hora de pared e ignoraría el cambio de hora."""
-    start = day_start(day).astimezone(timezone.utc)
-    end = day_start(day + timedelta(days=1)).astimezone(timezone.utc)
-    return int((end - start).total_seconds() // 3600)
+expected_hours = history.expected_hours  # misma lógica 23/24/25 h
 
 
 def fetch_esios(start: datetime, end_exclusive: datetime, token: str) -> dict:
@@ -178,11 +178,30 @@ def write_json(path: str, data: dict) -> None:
     os.replace(temp, path)
 
 
+def fetch_range_days(start: date, end: date, token: str) -> dict:
+    """Días COMPLETOS de [start, end] (inclusive), pidiendo a ESIOS en bloques de 31 días."""
+    result: dict = {}
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=30), end)
+        try:
+            payload = fetch_esios(day_start(chunk_start), day_start(chunk_end + timedelta(days=1)), token)
+            for day, values in complete_days(group_by_madrid_day(payload)).items():
+                if chunk_start <= day <= chunk_end:
+                    result[day] = values
+        except (TransientError, KeyError, ValueError, TypeError) as error:
+            log(f"Histórico: bloque {chunk_start} → {chunk_end} no disponible ({error})")
+        chunk_start = chunk_end + timedelta(days=1)
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", default="site/pvpc.json")
     parser.add_argument("--require-tomorrow", action="store_true",
                         help="reintenta hasta que los precios de mañana estén publicados")
+    parser.add_argument("--skip-history", action="store_true",
+                        help="no actualizar history_daily.json / history_12m.json")
     parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("MAX_ATTEMPTS", "10")))
     parser.add_argument("--retry-seconds", type=int, default=int(os.environ.get("RETRY_SECONDS", "600")))
     args = parser.parse_args(argv)
@@ -221,6 +240,17 @@ def main(argv: list[str] | None = None) -> int:
                                   indicator_name, now)
             write_json(args.output, output)
             log(f"OK: {args.output} -> {output['meta']['hours_per_day']}")
+            if not args.skip_history:
+                try:
+                    history.update_history(
+                        os.path.dirname(os.path.abspath(args.output)),
+                        today,
+                        {d: v for d, v in available.items() if d <= today},
+                        lambda start, end: fetch_range_days(start, end, token),
+                        now,
+                    )
+                except Exception as error:  # el histórico nunca debe impedir publicar los precios
+                    log(f"AVISO: no se pudo actualizar el histórico: {error!r}")
             return 0
 
         if attempt < args.max_attempts:

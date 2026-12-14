@@ -19,6 +19,11 @@ import fetch_pvpc as fp  # noqa: E402
 FAR_FUTURE = datetime(2100, 1, 1, tzinfo=timezone.utc)
 
 
+def price_at(instant: datetime) -> float:
+    """Precio simulado: depende solo de la hora absoluta (determinista entre peticiones)."""
+    return 100.0 + int(instant.timestamp() // 3600) % 50
+
+
 class MockEsios(BaseHTTPRequestHandler):
     max_end = FAR_FUTURE      # última marca disponible (exclusiva)
     step_minutes = 60         # 15 para simular resolución cuartihoraria
@@ -45,17 +50,16 @@ class MockEsios(BaseHTTPRequestHandler):
         start = datetime.fromisoformat(query["start_date"][0]).astimezone(timezone.utc)
         end = datetime.fromisoformat(query["end_date"][0]).astimezone(timezone.utc)
         values = []
-        t, index = start, 0
+        t = start
         while t <= end and t < cls.max_end:
             local = t.astimezone(fp.MADRID)
             base = {
                 "datetime": local.isoformat(timespec="milliseconds"),
                 "datetime_utc": t.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
             }
-            values.append({**base, "value": 100.0 + index, "geo_id": 8741, "geo_name": "Península"})
+            values.append({**base, "value": price_at(t), "geo_id": 8741, "geo_name": "Península"})
             values.append({**base, "value": 999.0, "geo_id": 8742, "geo_name": "Canarias"})
             t += timedelta(minutes=cls.step_minutes)
-            index += 1
         body = json.dumps({"indicator": {"id": 1001, "name": "PVPC 2.0TD", "values": values}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -88,9 +92,14 @@ class FetchPvpcTest(unittest.TestCase):
         os.environ.pop("PVPC_NOW", None)
         self.tmp.cleanup()
 
-    def run_main(self, now_iso, *extra):
+    def run_main(self, now_iso, *extra, history=False):
         os.environ["PVPC_NOW"] = now_iso
-        return fp.main(["--output", self.out, "--max-attempts", "3", "--retry-seconds", "0", *extra])
+        flags = [] if history else ["--skip-history"]
+        return fp.main(["--output", self.out, "--max-attempts", "3", "--retry-seconds", "0", *flags, *extra])
+
+    def read_site(self, name):
+        with open(os.path.join(os.path.dirname(self.out), name), encoding="utf-8") as handle:
+            return json.load(handle)
 
     def read(self):
         with open(self.out, encoding="utf-8") as handle:
@@ -105,7 +114,8 @@ class FetchPvpcTest(unittest.TestCase):
         self.assertEqual(values[0]["datetime_utc"], "2026-12-09T23:00:00.000Z")
         self.assertEqual(values[0]["datetime"], "2026-12-10T00:00:00.000+01:00")
         self.assertEqual({v["geo_id"] for v in values}, {8741})  # Canarias descartada
-        self.assertEqual(values[0]["value"], 100.0)
+        first_instant = datetime(2026, 12, 9, 23, tzinfo=timezone.utc)
+        self.assertEqual(values[0]["value"], price_at(first_instant))
 
     def test_cambio_de_hora_primavera_23h(self):
         self.assertEqual(self.run_main("2027-03-27T20:30:00+01:00", "--require-tomorrow"), 0)
@@ -163,6 +173,96 @@ class FetchPvpcTest(unittest.TestCase):
         self.assertEqual(MockEsios.last_headers.get("x-api-key"), "token-de-prueba")
         with open(self.out, encoding="utf-8") as handle:
             self.assertNotIn("token-de-prueba", handle.read())
+
+    # ------------------------------------------------------------ histórico
+
+    def test_historico_90_dias_con_detalle_y_365_resumidos(self):
+        self.assertEqual(
+            self.run_main("2026-12-10T20:30:00+01:00", "--require-tomorrow", history=True), 0)
+
+        daily = self.read_site("history_daily.json")
+        days = daily["days"]
+        self.assertEqual(len(days), 90)
+        self.assertEqual((days[0]["date"], days[-1]["date"]), ("2026-09-12", "2026-12-10"))
+        self.assertEqual(daily["meta"]["unit"], "EUR/MWh")
+
+        oct25 = next(d for d in days if d["date"] == "2026-10-25")
+        self.assertEqual(oct25["hours"], 25)
+        self.assertEqual(len(oct25["hourly"]), 25)
+
+        for day in days:
+            self.assertEqual(len(day["hourly"]), day["hours"], day["date"])
+            self.assertEqual(day["min"], min(day["hourly"]))
+            self.assertEqual(day["max"], max(day["hourly"]))
+            self.assertAlmostEqual(day["avg"], sum(day["hourly"]) / day["hours"], delta=0.01)
+
+        summary = self.read_site("history_12m.json")
+        self.assertEqual(len(summary["daily"]), 365)
+        self.assertEqual(summary["daily"][0]["date"], "2025-12-11")
+        self.assertTrue(all("hourly" not in d for d in summary["daily"]))
+        mar29 = next(d for d in summary["daily"] if d["date"] == "2026-03-29")
+        self.assertEqual(mar29["hours"], 23)
+
+        monthly = summary["monthly"]
+        self.assertEqual(monthly[-1]["month"], "2026-12")
+        self.assertEqual(monthly[-1]["days"], 10)
+        self.assertEqual(sum(m["days"] for m in monthly), 365)
+        weekly = summary["weekly"]
+        self.assertEqual(sum(w["days"] for w in weekly), 365)
+        self.assertTrue(all(w["days"] <= 7 for w in weekly))
+        self.assertEqual(weekly[-1]["week"], "2026-12-07")  # lunes de la semana del 10 dic
+
+    def test_historico_incremental_no_repite_peticiones(self):
+        self.run_main("2026-12-10T20:30:00+01:00", "--require-tomorrow", history=True)
+        calls_after_first = MockEsios.calls
+        self.assertGreater(calls_after_first, 2)  # primera vez: rellena el rango
+
+        # Misma fecha: solo la petición principal.
+        self.run_main("2026-12-10T20:40:00+01:00", "--require-tomorrow", history=True)
+        self.assertEqual(MockEsios.calls, calls_after_first + 1)
+
+        # Al día siguiente: hoy ya viene en la petición principal, nada que rellenar.
+        self.run_main("2026-12-11T20:30:00+01:00", "--require-tomorrow", history=True)
+        self.assertEqual(MockEsios.calls, calls_after_first + 2)
+
+        days = self.read_site("history_daily.json")["days"]
+        self.assertEqual((days[0]["date"], days[-1]["date"]), ("2026-09-13", "2026-12-11"))
+        self.assertEqual(len(days), 90)
+        dates = [d["date"] for d in days]
+        self.assertEqual(len(dates), len(set(dates)))  # sin duplicados
+
+    def test_historico_rellena_huecos(self):
+        self.run_main("2026-12-10T20:30:00+01:00", "--require-tomorrow", history=True)
+        calls = MockEsios.calls
+
+        for name, key in (("history_daily.json", "days"), ("history_12m.json", "daily")):
+            path = os.path.join(os.path.dirname(self.out), name)
+            data = self.read_site(name)
+            data[key] = [d for d in data[key] if d["date"] != "2026-12-05"]
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+
+        self.run_main("2026-12-10T20:30:00+01:00", "--require-tomorrow", history=True)
+
+        self.assertEqual(MockEsios.calls, calls + 2)  # principal + un bloque para el hueco
+        self.assertIn("2026-12-05", [d["date"] for d in self.read_site("history_daily.json")["days"]])
+        self.assertIn("2026-12-05", [d["date"] for d in self.read_site("history_12m.json")["daily"]])
+
+    def test_ficheros_corruptos_se_regeneran(self):
+        site = os.path.dirname(self.out)
+        os.makedirs(site, exist_ok=True)
+        for name in ("history_daily.json", "history_12m.json"):
+            with open(os.path.join(site, name), "w", encoding="utf-8") as handle:
+                handle.write("{no es json")
+
+        self.assertEqual(self.run_main("2026-12-10T20:30:00+01:00", history=True), 0)
+        self.assertEqual(len(self.read_site("history_daily.json")["days"]), 90)
+
+    def test_un_fallo_del_historico_no_impide_publicar_precios(self):
+        from unittest import mock
+        with mock.patch.object(fp.history, "update_history", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.run_main("2026-12-10T20:30:00+01:00", history=True), 0)
+        self.assertTrue(os.path.exists(self.out))
 
     def test_sin_token_falla(self):
         saved = os.environ.pop("ESIOS_TOKEN")
