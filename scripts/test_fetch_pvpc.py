@@ -87,9 +87,12 @@ class FetchPvpcTest(unittest.TestCase):
         MockEsios.on_call = None
         self.tmp = tempfile.TemporaryDirectory()
         self.out = os.path.join(self.tmp.name, "site", "pvpc.json")
+        self.gh_output = os.path.join(self.tmp.name, "github_output")
+        os.environ["GITHUB_OUTPUT"] = self.gh_output
 
     def tearDown(self):
         os.environ.pop("PVPC_NOW", None)
+        os.environ.pop("GITHUB_OUTPUT", None)
         self.tmp.cleanup()
 
     def run_main(self, now_iso, *extra, history=False):
@@ -173,6 +176,88 @@ class FetchPvpcTest(unittest.TestCase):
         self.assertEqual(MockEsios.last_headers.get("x-api-key"), "token-de-prueba")
         with open(self.out, encoding="utf-8") as handle:
             self.assertNotIn("token-de-prueba", handle.read())
+
+    # ------------------------------------------- cron: no repetir lo ya publicado
+
+    def read_outputs(self):
+        try:
+            with open(self.gh_output, encoding="utf-8") as handle:
+                return [line.strip() for line in handle if line.strip()]
+        except OSError:
+            return []
+
+    def test_skip_if_published_no_hace_peticiones_si_manana_ya_esta(self):
+        self.assertEqual(self.run_main("2026-12-10T20:10:00+01:00", "--require-tomorrow"), 0)
+        calls = MockEsios.calls
+        self.assertEqual(self.read_outputs(), ["published=true"])
+
+        # Otro disparo del cron más tarde: no debe pedir nada ni republicar.
+        code = self.run_main("2026-12-10T20:25:00+01:00", "--require-tomorrow", "--skip-if-published")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(MockEsios.calls, calls)
+        self.assertEqual(self.read_outputs(), ["published=true", "published=false"])
+
+    def test_skip_if_published_descarga_si_aun_falta_manana(self):
+        # Solo "hoy" publicado (como el pvpc.json de la víspera).
+        MockEsios.max_end = fp.day_start(datetime(2026, 12, 11).date()).astimezone(timezone.utc)
+        self.assertEqual(self.run_main("2026-12-10T08:00:00+01:00"), 0)
+        self.assertEqual(self.read()["meta"]["days"], ["2026-12-10"])
+        calls = MockEsios.calls
+
+        # Llega la publicación de mañana.
+        MockEsios.max_end = FAR_FUTURE
+        code = self.run_main("2026-12-10T20:20:00+01:00", "--require-tomorrow", "--skip-if-published")
+
+        self.assertEqual(code, 0)
+        self.assertGreater(MockEsios.calls, calls)
+        self.assertEqual(self.read()["meta"]["days"], ["2026-12-10", "2026-12-11"])
+        self.assertEqual(self.read_outputs()[-1], "published=true")
+
+    def test_skip_if_published_se_ignora_sin_require_tomorrow(self):
+        self.assertEqual(self.run_main("2026-12-10T20:10:00+01:00", "--require-tomorrow"), 0)
+        calls = MockEsios.calls
+
+        self.assertEqual(self.run_main("2026-12-10T20:25:00+01:00", "--skip-if-published"), 0)
+
+        self.assertGreater(MockEsios.calls, calls)  # la ejecución matinal no se salta
+
+    def test_un_pvpc_json_ajeno_o_corrupto_no_se_considera_publicado(self):
+        os.makedirs(os.path.dirname(self.out), exist_ok=True)
+        with open(self.out, "w", encoding="utf-8") as handle:
+            handle.write("{no es json")
+
+        self.assertEqual(
+            self.run_main("2026-12-10T20:20:00+01:00", "--require-tomorrow", "--skip-if-published"), 0)
+
+        self.assertGreater(MockEsios.calls, 0)
+        self.assertEqual(self.read()["meta"]["days"], ["2026-12-10", "2026-12-11"])
+
+    def test_la_espera_entre_reintentos_es_corta_por_defecto(self):
+        import argparse
+        captured = {}
+
+        original = argparse.ArgumentParser.parse_args
+
+        def spy(self_, argv=None, namespace=None):
+            ns = original(self_, argv, namespace)
+            captured["attempts"] = ns.max_attempts
+            captured["retry"] = ns.retry_seconds
+            return ns
+
+        env_backup = {k: os.environ.pop(k, None) for k in ("MAX_ATTEMPTS", "RETRY_SECONDS")}
+        try:
+            argparse.ArgumentParser.parse_args = spy
+            os.environ["PVPC_NOW"] = "2026-12-10T20:30:00+01:00"
+            fp.main(["--output", self.out, "--skip-history"])
+        finally:
+            argparse.ArgumentParser.parse_args = original
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+
+        self.assertEqual(captured["retry"], 180)
+        self.assertEqual(captured["attempts"], 20)
 
     # ------------------------------------------------------------ histórico
 

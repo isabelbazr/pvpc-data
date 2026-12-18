@@ -5,11 +5,25 @@ name: Fetch PVPC
 
 on:
   schedule:
-    # 20:20 hora española. GitHub Actions usa UTC y no conoce el cambio de hora,
-    # así que se programan las dos posibilidades; el paso "gate" deja pasar
-    # únicamente la que en ese momento corresponde a las 20:xx de Madrid.
-    - cron: '20 19 * * *'   # invierno (CET, UTC+1)
-    - cron: '20 18 * * *'   # verano (CEST, UTC+2)
+    # REE publica los precios de mañana hacia las 20:15 (hora de Madrid).
+    #
+    # GitHub Actions programa en UTC y no conoce el cambio de hora, así que cada
+    # disparo se declara dos veces (invierno UTC+1 / verano UTC+2). Además, `schedule`
+    # es "mejor esfuerzo": GitHub puede retrasar el inicio decenas de minutos. Por eso
+    # hay VARIOS disparos escalonados alrededor de las 20:15 (20:08, 20:14, 20:20 y
+    # 20:28 hora de Madrid): el primero que arranque empieza a vigilar la publicación
+    # y los demás, si ya está publicada, terminan en segundos sin hacer nada.
+    #
+    # Invierno (CET = UTC+1) → 19:xx UTC
+    - cron: '8 19 * * *'
+    - cron: '14 19 * * *'
+    - cron: '20 19 * * *'
+    - cron: '28 19 * * *'
+    # Verano (CEST = UTC+2) → 18:xx UTC
+    - cron: '8 18 * * *'
+    - cron: '14 18 * * *'
+    - cron: '20 18 * * *'
+    - cron: '28 18 * * *'
     # Respaldo matinal (~06:15/07:15): rellena "hoy" si la ejecución nocturna falló.
     - cron: '15 5 * * *'
   workflow_dispatch:
@@ -37,22 +51,37 @@ jobs:
           EVENT: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
           INPUT_REQUIRE_TOMORROW: ${{ inputs.require_tomorrow }}
+          MORNING_CRON: '15 5 * * *'
         run: |
-          madrid_hour=$(TZ=Europe/Madrid date +%H)
+          madrid_hm=$(TZ=Europe/Madrid date +%H%M)
+          echo "Evento: $EVENT · cron: ${SCHEDULE:--} · hora real de inicio en Madrid: $(TZ=Europe/Madrid date +%H:%M:%S)"
+
           run=true
           require_tomorrow=false
-          case "$EVENT:$SCHEDULE" in
-            schedule:"20 19 * * *"|schedule:"20 18 * * *")
-              require_tomorrow=true
-              if [ "$madrid_hour" != "20" ]; then run=false; fi
+          skip_if_published=false
+          case "$EVENT" in
+            schedule)
+              if [ "$SCHEDULE" != "$MORNING_CRON" ]; then
+                # Disparo de la tarde: vigilar la publicación de mañana.
+                require_tomorrow=true
+                skip_if_published=true
+                # Solo entre las 20:00 y las 21:30 de Madrid. Cada disparo existe en
+                # versión invierno y verano: el de la otra estación cae fuera de la
+                # franja (o, en verano, tarde y sin efecto porque ya estará publicado).
+                if [ "$((10#$madrid_hm))" -lt 2000 ] || [ "$((10#$madrid_hm))" -ge 2130 ]; then
+                  run=false
+                fi
+              fi
               ;;
-            workflow_dispatch:*)
+            workflow_dispatch)
               if [ "$INPUT_REQUIRE_TOMORROW" = "true" ]; then require_tomorrow=true; fi
               ;;
           esac
-          echo "Hora en Madrid: $madrid_hour · run=$run · require_tomorrow=$require_tomorrow"
+
+          echo "run=$run · require_tomorrow=$require_tomorrow · skip_if_published=$skip_if_published"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "require_tomorrow=$require_tomorrow" >> "$GITHUB_OUTPUT"
+          echo "skip_if_published=$skip_if_published" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         if: steps.gate.outputs.run == 'true'
@@ -73,20 +102,25 @@ jobs:
           path: site
 
       - name: Descargar PVPC (ESIOS indicador 1001) y actualizar histórico
+        id: fetch
         if: steps.gate.outputs.run == 'true'
         env:
           ESIOS_TOKEN: ${{ secrets.ESIOS_TOKEN }}
           REQUIRE_TOMORROW: ${{ steps.gate.outputs.require_tomorrow }}
+          SKIP_IF_PUBLISHED: ${{ steps.gate.outputs.skip_if_published }}
+          # Espera entre comprobaciones mientras REE no publique: 3 min x 20 = 60 min.
+          RETRY_SECONDS: '180'
+          MAX_ATTEMPTS: '20'
         run: |
+          mkdir -p site
           args="--output site/pvpc.json"
           if [ "$REQUIRE_TOMORROW" = "true" ]; then args="$args --require-tomorrow"; fi
-          mkdir -p site
+          if [ "$SKIP_IF_PUBLISHED" = "true" ]; then args="$args --skip-if-published"; fi
           python scripts/fetch_pvpc.py $args
-          head -c 300 site/pvpc.json; echo
           ls -la site
 
       - name: Publicar en GitHub Pages (rama gh-pages)
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.fetch.outputs.published == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

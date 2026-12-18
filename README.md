@@ -20,6 +20,19 @@ El histórico es **incremental**: cada ejecución añade los días nuevos, dedup
 pide a ESIOS los días que faltan. La primera ejecución rellena hasta 365 días hacia atrás
 (≈12 peticiones); después no hace peticiones extra. Un fallo del histórico nunca impide publicar `pvpc.json`.
 
+## Cuándo se ejecuta (y por qué no es "a las 20:15 en punto")
+
+REE publica los precios de mañana hacia las **20:15 (Madrid)**. `on: schedule` de GitHub Actions es
+*mejor esfuerzo*: el disparo se encola y puede empezar con retraso (en horas de mucha carga, decenas de minutos).
+Por eso el workflow:
+
+1. Se dispara **4 veces escalonadas** (20:08, 20:14, 20:20 y 20:28 de Madrid; declaradas en horario de invierno y de verano).
+2. El primero que arranca **vigila** la publicación cada **3 minutos** (hasta 60 min) y publica en cuanto REE la saca.
+3. Los demás, si `pvpc.json` ya incluye mañana, **terminan en segundos** sin pedir nada ni republicar (`--skip-if-published`).
+4. Solo corre si en Madrid son entre las 20:00 y las 21:30.
+
+En el log de cada ejecución, el primer paso imprime qué cron la disparó y la hora real de inicio en Madrid.
+
 ## Puesta en marcha
 
 1. Crea un repositorio **público** (por ejemplo `pvpc-data`) y sube estos ficheros.

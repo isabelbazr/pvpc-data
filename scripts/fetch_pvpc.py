@@ -178,6 +178,22 @@ def write_json(path: str, data: dict) -> None:
     os.replace(temp, path)
 
 
+def set_output(name: str, value: str) -> None:
+    """Expone un valor al workflow (GITHUB_OUTPUT). Fuera de Actions no hace nada."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{name}={value}\n")
+
+
+def tomorrow_already_published(path: str, today: date) -> bool:
+    """¿El pvpc.json ya publicado incluye el día de mañana COMPLETO?"""
+    tomorrow = today + timedelta(days=1)
+    meta = history.load_json(path).get("meta")
+    hours = meta.get("hours_per_day") if isinstance(meta, dict) else None
+    return isinstance(hours, dict) and hours.get(tomorrow.isoformat()) == expected_hours(tomorrow)
+
+
 def fetch_range_days(start: date, end: date, token: str) -> dict:
     """Días COMPLETOS de [start, end] (inclusive), pidiendo a ESIOS en bloques de 31 días."""
     result: dict = {}
@@ -202,14 +218,25 @@ def main(argv: list[str] | None = None) -> int:
                         help="reintenta hasta que los precios de mañana estén publicados")
     parser.add_argument("--skip-history", action="store_true",
                         help="no actualizar history_daily.json / history_12m.json")
-    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("MAX_ATTEMPTS", "10")))
-    parser.add_argument("--retry-seconds", type=int, default=int(os.environ.get("RETRY_SECONDS", "600")))
+    parser.add_argument("--skip-if-published", action="store_true",
+                        help="con --require-tomorrow: si pvpc.json ya incluye mañana, termina sin pedir nada")
+    parser.add_argument("--max-attempts", type=int, default=int(os.environ.get("MAX_ATTEMPTS", "20")))
+    parser.add_argument("--retry-seconds", type=int, default=int(os.environ.get("RETRY_SECONDS", "180")))
     args = parser.parse_args(argv)
 
     token = os.environ.get("ESIOS_TOKEN", "").strip()
     if not token:
         log("ERROR: falta la variable de entorno ESIOS_TOKEN.")
         return 2
+
+    if (
+        args.skip_if_published
+        and args.require_tomorrow
+        and tomorrow_already_published(args.output, now_madrid().date())
+    ):
+        log("Los precios de mañana ya están publicados: no hay nada que hacer.")
+        set_output("published", "false")
+        return 0
 
     indicator_name = "Término de facturación de energía activa del PVPC 2.0TD"
     for attempt in range(1, args.max_attempts + 1):
@@ -240,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
                                   indicator_name, now)
             write_json(args.output, output)
             log(f"OK: {args.output} -> {output['meta']['hours_per_day']}")
+            set_output("published", "true")
             if not args.skip_history:
                 try:
                     history.update_history(
