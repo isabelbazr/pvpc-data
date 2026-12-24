@@ -1,6 +1,6 @@
 # pvpc-data
 
-Proxy estático y gratuito de precios PVPC para la app **PVPC al Minuto**.
+Proxy estático y gratuito de precios PVPC para la app **Kil-o-Watt**.
 
 Un workflow de GitHub Actions descarga cada día a las 20:20 (hora de Madrid) el indicador
 ESIOS 1001 (PVPC 2.0TD) de hoy y mañana con un token guardado como *secret*, y lo publica

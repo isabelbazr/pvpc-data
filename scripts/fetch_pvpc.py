@@ -86,7 +86,7 @@ def fetch_esios(start: datetime, end_exclusive: datetime, token: str) -> dict:
         "Accept": "application/json; application/vnd.esios-api-v1+json",
         "Content-Type": "application/json",
         "x-api-key": token,
-        "User-Agent": "pvpc-al-minuto-fetcher/1.0",
+        "User-Agent": "kil-o-watt-fetcher/1.0",
     }
 
     last_error: Exception | None = None
